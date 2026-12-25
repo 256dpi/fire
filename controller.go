@@ -25,6 +25,9 @@ import (
 
 const blankCursor = "*"
 
+// the maximum number of times a conflicting write operation is attempted
+const maxWriteAttempts = 25
+
 var cursorEncoding = base64.URLEncoding.WithPadding(base64.NoPadding)
 
 // Stage defines a controller callback stage.
@@ -247,6 +250,23 @@ type Controller struct {
 	// a TTL index to delete the documents automatically after some timeout.
 	SoftDelete bool
 
+	// RetryConflicts can be set to true to retry create, update and delete
+	// operations that conflict with other operations. Without it, all but one
+	// of the operations that write or lock the same document at the same time
+	// fail with an internal server error. If enabled, the controller will abort
+	// the transaction and run the operation again, until it succeeds, a fixed
+	// number of attempts has been used or WriteTimeout has elapsed. In the last
+	// two cases the request is aborted with ErrWriteConflict.
+	//
+	// Every attempt starts with a fresh context and runs all callbacks again.
+	// Database writes of a failed attempt are rolled back, but other effects
+	// like sent emails, calls to other services, values changed in place in the
+	// custom data map or captured variables are not. All callbacks used by the
+	// controller must therefore tolerate being run multiple times per request.
+	//
+	// Note: Actions are not retried, as they are not run in a transaction.
+	RetryConflicts bool
+
 	parser     jsonapi.Parser
 	meta       *coal.Meta
 	properties map[string]func(coal.Model) (interface{}, error)
@@ -441,7 +461,9 @@ func (c *Controller) handle(prefix string, ctx *Context, selector bson.M, write 
 	ctx.RelationshipFilters = map[string][]bson.M{}
 
 	// run operation with transaction if not an action
-	if !ctx.Operation.Action() {
+	if c.RetryConflicts && ctx.Operation.Write() && !coal.HasTransaction(ctx.Context) {
+		xo.AbortIf(c.retryOperation(ctx))
+	} else if !ctx.Operation.Action() {
 		xo.AbortIf(c.Store.T(ctx.Context, ctx.Operation.Read(), func(tc context.Context) error {
 			return ctx.With(tc, func() error {
 				c.runOperation(ctx)
@@ -452,10 +474,58 @@ func (c *Controller) handle(prefix string, ctx *Context, selector bson.M, write 
 		c.runOperation(ctx)
 	}
 
+	// write status if resource has been deleted
+	if write && ctx.Operation == Delete {
+		ctx.ResponseWriter.WriteHeader(ctx.ResponseCode)
+	}
+
 	// write response if available
 	if write && ctx.Response != nil {
 		xo.AbortIf(jsonapi.WriteResponse(ctx.ResponseWriter, ctx.ResponseCode, ctx.Response))
 	}
+}
+
+func (c *Controller) retryOperation(ctx *Context) error {
+	// trace
+	ctx.Tracer.Push("fire/Controller.retryOperation")
+	defer ctx.Tracer.Pop()
+
+	// retain prepared context
+	prepared := ctx.clone()
+
+	// determine deadline for all attempts
+	deadline := time.Now().Add(c.WriteTimeout)
+
+	// run operation until it does not conflict
+	err := c.Store.RT(ctx.Context, maxWriteAttempts, func(tc context.Context) (err error) {
+		// return aborts as errors to have them checked, panics are passed on
+		defer xo.Resume(func(e error) {
+			err = e
+		})
+
+		// check deadline
+		if !time.Now().Before(deadline) {
+			return ErrWriteConflict.Wrap()
+		}
+
+		// apply the deadline to the operation only, as the transaction could
+		// otherwise not be aborted anymore and would keep its locks
+		tc, cancel := context.WithDeadline(tc, deadline)
+		defer cancel()
+
+		// reset context
+		*ctx = prepared.clone()
+
+		return ctx.With(tc, func() error {
+			c.runOperation(ctx)
+			return nil
+		})
+	})
+	if coal.IsTransient(err) {
+		return ErrWriteConflict.Wrap()
+	}
+
+	return err
 }
 
 func (c *Controller) runOperation(ctx *Context) {
@@ -868,8 +938,8 @@ func (c *Controller) deleteResource(ctx *Context) {
 	// run notifiers
 	c.runCallbacks(ctx, Notifier, c.Notifiers, http.StatusInternalServerError)
 
-	// set status
-	ctx.ResponseWriter.WriteHeader(http.StatusNoContent)
+	// set status, it is written once the transaction has been committed
+	ctx.ResponseCode = http.StatusNoContent
 }
 
 func (c *Controller) getRelatedResources(ctx *Context) {

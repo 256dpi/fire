@@ -3,6 +3,7 @@ package coal
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net/url"
 	"strings"
 	"sync"
@@ -15,6 +16,13 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/readconcern"
 	"go.mongodb.org/mongo-driver/mongo/writeconcern"
 	"go.mongodb.org/mongo-driver/x/mongo/driver"
+
+	"github.com/256dpi/fire/stick"
+)
+
+const (
+	retryMinDelay = 5 * time.Millisecond
+	retryMaxDelay = 250 * time.Millisecond
 )
 
 // MustConnect will call Connect and panic on errors.
@@ -262,6 +270,11 @@ func (s *Store) T(ctx context.Context, readOnly bool, fn func(ctx context.Contex
 // RT will create a transaction around the specified callback and retry the
 // transaction on transient errors up to the specified amount of attempts. See T
 // for details on other transactional behaviours.
+//
+// The attempts are separated by a short random and increasing delay, as only
+// one of the transactions that write the same document succeeds at a time. If
+// all attempts have been used, the last error is returned which can be checked
+// using IsTransient.
 func (s *Store) RT(ctx context.Context, maxAttempts int, fn func(ctx context.Context) error) error {
 	// ensure context
 	if ctx == nil {
@@ -307,7 +320,7 @@ func (s *Store) RT(ctx context.Context, maxAttempts int, fn func(ctx context.Con
 				_ = sc.AbortTransaction(sc)
 
 				// handle transient transaction errors
-				if attempts < maxAttempts && sc.Err() == nil && isTransientTransactionError(err) {
+				if attempts < maxAttempts && sc.Err() == nil && IsTransient(err) && retryDelay(sc, attempts) {
 					continue
 				}
 
@@ -325,7 +338,7 @@ func (s *Store) RT(ctx context.Context, maxAttempts int, fn func(ctx context.Con
 				}
 
 				// handle transient transaction errors
-				if attempts < maxAttempts && sc.Err() == nil && isTransientTransactionError(err) {
+				if attempts < maxAttempts && sc.Err() == nil && IsTransient(err) && retryDelay(sc, attempts) {
 					continue
 				}
 
@@ -382,9 +395,30 @@ func HasTransaction(ctx context.Context) bool {
 	return ok
 }
 
-func isTransientTransactionError(err error) bool {
+// IsTransient returns whether the provided error describes a transient
+// transaction error (e.g. a write conflict). The whole transaction may be tried
+// again if such an error is encountered.
+func IsTransient(err error) bool {
 	var cmdErr mongo.CommandError
 	return errors.As(err, &cmdErr) && cmdErr.HasErrorLabel(driver.TransientTransactionError)
+}
+
+// retryDelay will wait before a transaction is tried again and return whether
+// the context is still alive.
+func retryDelay(ctx context.Context, attempt int) bool {
+	// get delay
+	delay := stick.Backoff(retryMinDelay, retryMaxDelay, 2, attempt-1)
+
+	// randomize delay to separate competing transactions
+	delay = delay/2 + rand.N(delay/2)
+
+	// await delay
+	select {
+	case <-time.After(delay):
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func isUnknownCommitResultError(err error) bool {

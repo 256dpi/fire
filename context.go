@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 
 	"github.com/256dpi/jsonapi/v2"
 	"github.com/256dpi/xo"
@@ -320,6 +322,36 @@ func (c *Context) With(ctx context.Context, fn func() error) error {
 
 	// yield
 	return fn()
+}
+
+// clone returns a copy of the context that does not share any of the maps and
+// slices that are changed by callbacks. The values in the maps are not copied.
+func (c *Context) clone() Context {
+	// copy context
+	cc := *c
+
+	// copy maps
+	cc.Data = maps.Clone(c.Data)
+	cc.Selector = maps.Clone(c.Selector)
+
+	// copy slices
+	cc.Filters = slices.Clone(c.Filters)
+	cc.Sorting = slices.Clone(c.Sorting)
+	cc.ReadableFields = slices.Clone(c.ReadableFields)
+	cc.WritableFields = slices.Clone(c.WritableFields)
+	cc.ReadableProperties = slices.Clone(c.ReadableProperties)
+
+	// copy maps of slices
+	cc.Defers = maps.Clone(c.Defers)
+	for stage, list := range cc.Defers {
+		cc.Defers[stage] = slices.Clone(list)
+	}
+	cc.RelationshipFilters = maps.Clone(c.RelationshipFilters)
+	for name, list := range cc.RelationshipFilters {
+		cc.RelationshipFilters[name] = slices.Clone(list)
+	}
+
+	return cc
 }
 
 // Defer will defer the provided handler and run it after all controller

@@ -3,9 +3,12 @@ package fire
 import (
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/256dpi/jsonapi/v2"
 	"github.com/256dpi/serve"
@@ -7686,5 +7689,224 @@ func TestTransactions(t *testing.T) {
 		assert.Equal(t, "Post 1", stick.MustGet(tester.Fetch(&postModel{}, coal.MustFromHex(id)), "Title"))
 
 		assert.Equal(t, []string{"foo", "foo"}, errs)
+	})
+}
+
+func TestRetryConflicts(t *testing.T) {
+	withTester(t, func(t *testing.T, tester *Tester) {
+		post := tester.Insert(&postModel{
+			Title: "Post",
+		}).(*postModel)
+
+		tester.Assign("", &Controller{
+			Model:          &fooModel{},
+			RetryConflicts: true,
+			Validators: L{
+				C("lock", Validator, All(), func(ctx *Context) error {
+					var post2 postModel
+					found, err := ctx.Store.M(&post2).Find(ctx, &post2, post.ID(), true)
+					if err != nil {
+						return err
+					} else if !found {
+						return xo.F("missing post")
+					}
+					return nil
+				}),
+			},
+		}, &Controller{
+			Model: &barModel{},
+		})
+
+		// create foos that all lock the same post
+		var wg sync.WaitGroup
+		for i := 0; i < 20; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tester.Request("POST", "foos", `{
+					"data": {
+						"type": "foos",
+						"attributes": {
+							"string": "foo"
+						}
+					}
+				}`, func(r *httptest.ResponseRecorder, rq *http.Request) {
+					assert.Equal(t, http.StatusCreated, r.Result().StatusCode, tester.DebugRequest(rq, r))
+				})
+			}()
+		}
+		wg.Wait()
+
+		assert.Equal(t, 20, tester.Count(&fooModel{}))
+	})
+}
+
+func TestRetryConflictsAttempts(t *testing.T) {
+	withTester(t, func(t *testing.T, tester *Tester) {
+		conflict := mongo.CommandError{
+			Code:   112,
+			Name:   "WriteConflict",
+			Labels: []string{"TransientTransactionError"},
+		}
+
+		var attempts, deferred, failures int
+		var failure error
+		controller := &Controller{
+			Model:          &postModel{},
+			RetryConflicts: true,
+			Authorizers: L{
+				C("change", Authorizer, All(), func(ctx *Context) error {
+					attempts++
+
+					// the context must not carry anything from earlier attempts
+					assert.Empty(t, ctx.Data)
+					assert.Empty(t, ctx.Defers)
+					assert.Empty(t, ctx.Filters)
+					assert.Empty(t, ctx.RelationshipFilters)
+					assert.Nil(t, ctx.Model)
+					assert.Nil(t, ctx.Original)
+					assert.Nil(t, ctx.Response)
+					assert.Zero(t, ctx.ResponseCode)
+					assert.Contains(t, ctx.ReadableFields, "Published")
+					assert.Contains(t, ctx.WritableFields, "Published")
+					assert.Contains(t, ctx.ReadableProperties, "Virtual")
+
+					// change context
+					ctx.Data["foo"] = "bar"
+					ctx.Filters = append(ctx.Filters, bson.M{"Title": bson.M{"$ne": "foo"}})
+					ctx.RelationshipFilters["Comments"] = []bson.M{{"Message": "foo"}}
+					ctx.ReadableFields = []string{"Title"}
+					ctx.WritableFields = []string{"Title"}
+					ctx.ReadableProperties = nil
+					ctx.Defer(C("deferred", Notifier, All(), func(ctx *Context) error {
+						deferred++
+						return nil
+					}))
+
+					return nil
+				}),
+			},
+			Notifiers: L{
+				C("fail", Notifier, All(), func(ctx *Context) error {
+					// must be rolled back with a failed attempt
+					err := ctx.Store.M(&noteModel{}).Insert(ctx, &noteModel{
+						Base: coal.B(),
+						Post: ctx.Model.ID(),
+					})
+					if err != nil {
+						return err
+					}
+
+					if attempts <= failures {
+						return failure
+					}
+					return nil
+				}),
+			},
+			Properties: map[string]string{
+				"Virtual": "virtual",
+			},
+		}
+
+		var errs []string
+		group := tester.Assign("", controller, &Controller{
+			Model: &commentModel{},
+		}, &Controller{
+			Model: &selectionModel{},
+		}, &Controller{
+			Model: &noteModel{},
+		})
+		group.reporter = func(err error) {
+			errs = append(errs, err.Error())
+		}
+
+		reset := func(num int, err error) {
+			attempts, deferred, failures, failure, errs = 0, 0, num, err, nil
+			tester.Clean()
+		}
+
+		create := `{ "data": { "type": "posts", "attributes": { "title": "Post" } } }`
+
+		// create
+		reset(2, conflict)
+		tester.Request("POST", "posts", create, func(r *httptest.ResponseRecorder, rq *http.Request) {
+			assert.Equal(t, http.StatusCreated, r.Result().StatusCode, tester.DebugRequest(rq, r))
+		})
+		assert.Equal(t, 3, attempts)
+		assert.Equal(t, 1, deferred)
+		assert.Equal(t, 1, tester.Count(&postModel{}))
+		assert.Equal(t, 1, tester.Count(&noteModel{}))
+		assert.Empty(t, errs)
+
+		// update
+		reset(2, conflict)
+		post := tester.Insert(&postModel{Title: "Post"}).ID().Hex()
+		tester.Request("PATCH", "posts/"+post, `{
+			"data": { "type": "posts", "id": "`+post+`", "attributes": { "title": "Changed" } }
+		}`, func(r *httptest.ResponseRecorder, rq *http.Request) {
+			assert.Equal(t, http.StatusOK, r.Result().StatusCode, tester.DebugRequest(rq, r))
+		})
+		assert.Equal(t, 3, attempts)
+		assert.Equal(t, 1, deferred)
+		assert.Equal(t, "Changed", tester.FindLast(&postModel{}).(*postModel).Title)
+		assert.Equal(t, 1, tester.Count(&noteModel{}))
+
+		// delete
+		reset(2, conflict)
+		post = tester.Insert(&postModel{Title: "Post"}).ID().Hex()
+		tester.Request("DELETE", "posts/"+post, "", func(r *httptest.ResponseRecorder, rq *http.Request) {
+			assert.Equal(t, http.StatusNoContent, r.Result().StatusCode, tester.DebugRequest(rq, r))
+			assert.Empty(t, r.Body.String(), tester.DebugRequest(rq, r))
+		})
+		assert.Equal(t, 3, attempts)
+		assert.Equal(t, 0, tester.Count(&postModel{}))
+		assert.Equal(t, 1, tester.Count(&noteModel{}))
+
+		// other errors are not retried
+		reset(2, xo.F("other"))
+		tester.Request("POST", "posts", create, func(r *httptest.ResponseRecorder, rq *http.Request) {
+			assert.Equal(t, http.StatusInternalServerError, r.Result().StatusCode, tester.DebugRequest(rq, r))
+		})
+		assert.Equal(t, 1, attempts)
+		assert.Equal(t, []string{"other"}, errs)
+		assert.Equal(t, 0, tester.Count(&postModel{}))
+
+		// safe errors are not retried
+		reset(2, xo.SF("safe"))
+		tester.Request("POST", "posts", create, func(r *httptest.ResponseRecorder, rq *http.Request) {
+			assert.Equal(t, http.StatusInternalServerError, r.Result().StatusCode, tester.DebugRequest(rq, r))
+			assert.Contains(t, r.Body.String(), "safe")
+		})
+		assert.Equal(t, 1, attempts)
+
+		// write timeout bounds all attempts
+		reset(math.MaxInt, conflict)
+		controller.WriteTimeout = 100 * time.Millisecond
+		tester.Request("POST", "posts", create, func(r *httptest.ResponseRecorder, rq *http.Request) {
+			assert.Equal(t, http.StatusServiceUnavailable, r.Result().StatusCode, tester.DebugRequest(rq, r))
+			assert.JSONEq(t, `{
+				"errors": [
+					{
+						"status": "503",
+						"title": "service unavailable",
+						"detail": "write conflict"
+					}
+				]
+			}`, r.Body.String(), tester.DebugRequest(rq, r))
+		})
+		assert.Greater(t, attempts, 1)
+		assert.Less(t, attempts, maxWriteAttempts)
+		assert.Equal(t, 0, tester.Count(&postModel{}))
+		controller.WriteTimeout = 30 * time.Second
+
+		// without the flag nothing is retried
+		reset(2, conflict)
+		controller.RetryConflicts = false
+		tester.Request("POST", "posts", create, func(r *httptest.ResponseRecorder, rq *http.Request) {
+			assert.Equal(t, http.StatusInternalServerError, r.Result().StatusCode, tester.DebugRequest(rq, r))
+		})
+		assert.Equal(t, 1, attempts)
+		assert.Len(t, errs, 1)
+		assert.Equal(t, 0, tester.Count(&postModel{}))
 	})
 }

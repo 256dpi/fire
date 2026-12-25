@@ -24,6 +24,10 @@ var ErrResourceNotFound = xo.BW(jsonapi.NotFound("resource not found"))
 // the required uniqueness constraints.
 var ErrDocumentNotUnique = xo.BW(jsonapi.BadRequest("document not unique"))
 
+// ErrWriteConflict is returned if a write operation has been retried, but still
+// conflicts with other operations. The client may try again later.
+var ErrWriteConflict = xo.BW(jsonapi.ErrorFromStatus(http.StatusServiceUnavailable, "write conflict"))
+
 // BasicAuthorizer authorizes requests based on a simple credentials list.
 func BasicAuthorizer(credentials map[string]string) *Callback {
 	return C("fire/BasicAuthorizer", Authorizer, All(), func(ctx *Context) error {
