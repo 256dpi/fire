@@ -1,10 +1,12 @@
 package coal
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/256dpi/lungo"
 	"github.com/256dpi/xo"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -29,6 +31,12 @@ const (
 	// Opened is emitted when the stream has been opened the first time. If the
 	// receiver returns without and error it will not be emitted again in favor
 	// of the resumed event.
+	//
+	// Unless the stream has been resumed using a token, all writes that are not
+	// covered by the stream are returned by majority reads from the primary at
+	// this point. A receiver may therefore load existing documents and rely on
+	// the stream for all later changes. Documents that are written while the
+	// stream is opened may be loaded and also be yielded by the stream.
 	Opened Event = "opened"
 
 	// Resumed is emitted after the stream has been resumed.
@@ -130,6 +138,11 @@ func (s *Stream) open() error {
 			continue
 		}
 
+		// a cancellation caused by closing the stream is not an error
+		if !s.tomb.Alive() && errors.Is(err, context.Canceled) {
+			continue
+		}
+
 		// the stream cannot be resumed if its history was lost
 		if historyLost(err) {
 			panic(fmt.Sprintf("coal: stream on %q lost its history: %s", GetMeta(s.model).Collection, err.Error()))
@@ -188,6 +201,14 @@ func (s *Stream) tail() error {
 
 	// check if stream has been opened before
 	if !s.opened {
+		// await majority if not resumed
+		if s.token == nil {
+			err = s.awaitMajority(ctx, coll)
+			if err != nil {
+				return xo.W(err)
+			}
+		}
+
 		// signal opened
 		err = s.receiver(Opened, ID{}, nil, nil, s.token)
 		if err != nil {
@@ -288,6 +309,36 @@ func (s *Stream) tail() error {
 	}
 
 	return nil
+}
+
+// awaitMajority will wait until all writes that have been applied before the
+// call are returned by majority reads. A stream begins after the latest write,
+// which may not have been acknowledged by a majority yet. A document written
+// right before would otherwise neither be streamed nor returned by a read.
+func (s *Stream) awaitMajority(ctx context.Context, coll lungo.ICollection) error {
+	// a lungo engine always reads the latest writes
+	if s.store.Lungo() {
+		return nil
+	}
+
+	// prepare options
+	opts := options.Session().SetCausalConsistency(true)
+
+	return s.store.client.UseSessionWithOptions(ctx, opts, func(sc lungo.ISessionContext) error {
+		// advance the session to the latest write of the primary
+		err := s.store.DB().RunCommand(sc, bson.D{{Key: "ping", Value: 1}}).Err()
+		if err != nil {
+			return xo.W(err)
+		}
+
+		// the read waits until the write has been acknowledged by a majority
+		err = coll.FindOne(sc, bson.M{}, options.FindOne().SetProjection(bson.M{"_id": 1})).Err()
+		if err != nil && !IsMissing(err) {
+			return xo.W(err)
+		}
+
+		return nil
+	})
 }
 
 type change struct {

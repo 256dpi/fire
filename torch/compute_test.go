@@ -315,12 +315,18 @@ func TestComputeProgress(t *testing.T) {
 			},
 		}), func(env Env) {
 			var progress []float64
-			stream := coal.Reconcile(env.Store, &computeModel{}, nil, func(model coal.Model) {
+			loaded := make(chan struct{})
+			stream := coal.Reconcile(env.Store, &computeModel{}, func() {
+				close(loaded)
+			}, func(model coal.Model) {
 				progress = append(progress, model.(*computeModel).Status.Progress)
 			}, func(model coal.Model) {
 				progress = append(progress, model.(*computeModel).Status.Progress)
 			}, nil, nil)
 			defer stream.Close()
+
+			// the model is otherwise loaded and streamed
+			<-loaded
 
 			var model *computeModel
 			env.Await(t, 0, func() {

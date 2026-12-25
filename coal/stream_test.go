@@ -579,3 +579,21 @@ func lostToken(t *testing.T, tester *Tester) []byte {
 
 	return bytes
 }
+
+func TestStreamCloseWhileOpening(t *testing.T) {
+	withTester(t, func(t *testing.T, tester *Tester) {
+		for i := 0; i < 50; i++ {
+			var stopped bool
+			stream := OpenStream(tester.Store, &postModel{}, nil, func(e Event, id ID, model Model, err error, token []byte) error {
+				assert.NoError(t, err)
+				if e == Stopped {
+					stopped = true
+				}
+				return nil
+			})
+			time.Sleep(time.Duration(i) * 50 * time.Microsecond)
+			stream.Close()
+			assert.True(t, stopped)
+		}
+	})
+}

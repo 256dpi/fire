@@ -10,6 +10,10 @@ import (
 // automatically load existing models once the underlying stream has been opened.
 // After that it will yield all changes to the collection until the returned
 // stream has been closed.
+//
+// No change is missed, but models that are written while the stream is opened
+// may be loaded and also be yielded as created or updated by the stream. The
+// callbacks must therefore tolerate receiving the same model multiple times.
 func Reconcile(store *Store, model Model, loaded func(), created, updated func(Model), deleted func(ID), errored func(error)) *Stream {
 	// prepare load
 	load := func() error {
