@@ -332,10 +332,36 @@ func TestReactorModifierIdempotence(t *testing.T) {
 	// process of the insert will observe all updates
 
 	withStore(t, func(t *testing.T, store *coal.Store) {
-		Test(store, testModelOp(), func(env Env) {
+		blocked := make(chan struct{})
+		resumed := make(chan struct{})
+
+		// block on models without an input
+		op := testModelOp()
+		processor := op.Processor
+		op.Processor = func(ctx *Context) error {
+			if ctx.Model.(*testModel).Input == 0 {
+				blocked <- struct{}{}
+				<-resumed
+				return nil
+			}
+			return processor(ctx)
+		}
+
+		Test(store, op, func(env Env) {
 			model := &testModel{Input: 7}
 
 			num := env.Await(t, 0, func() {
+				// occupy both workers, as the job is otherwise processed at a
+				// random time between the updates
+				for i := 0; i < 2; i++ {
+					blocker := env.Insert(&testModel{})
+					_, err := env.Queue.Enqueue(nil, NewProcessJob("foo", blocker.ID()), 0, 0)
+					assert.NoError(t, err)
+				}
+				for i := 0; i < 2; i++ {
+					<-blocked
+				}
+
 				model = env.Create(t, model, nil, nil).Model.(*testModel)
 				assert.NotNil(t, model)
 
@@ -343,8 +369,10 @@ func TestReactorModifierIdempotence(t *testing.T) {
 					model.Input *= 2
 					env.Update(t, model, nil, nil)
 				}
+
+				close(resumed)
 			})
-			assert.Equal(t, 1, num)
+			assert.Equal(t, 3, num)
 
 			env.Refresh(model)
 			assert.NotNil(t, model)
