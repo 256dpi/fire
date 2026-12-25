@@ -23,6 +23,7 @@ import (
 const (
 	retryMinDelay = 5 * time.Millisecond
 	retryMaxDelay = 250 * time.Millisecond
+	abortTimeout  = 5 * time.Second
 )
 
 // MustConnect will call Connect and panic on errors.
@@ -243,21 +244,25 @@ func (s *Store) T(ctx context.Context, readOnly bool, fn func(ctx context.Contex
 			return xo.W(err)
 		}
 
+		// ensure transaction is aborted on errors and panics
+		defer func() {
+			_ = abortTransaction(sc)
+		}()
+
 		// call function
 		err = fn(context.WithValue(sc, Transaction{}, Transaction{
 			Store:    s,
 			ReadOnly: readOnly,
 		}))
 		if err != nil {
-			_ = sc.AbortTransaction(sc)
 			return xo.W(err)
 		}
 
 		// abort or commit transaction
 		if readOnly {
-			err = sc.AbortTransaction(sc)
+			err = abortTransaction(sc)
 		} else {
-			err = sc.CommitTransaction(sc)
+			err = commitTransaction(sc)
 		}
 		if err != nil {
 			return xo.W(err)
@@ -297,6 +302,11 @@ func (s *Store) RT(ctx context.Context, maxAttempts int, fn func(ctx context.Con
 
 	// start transaction
 	return xo.W(s.client.UseSessionWithOptions(ctx, opts, func(sc lungo.ISessionContext) error {
+		// ensure transaction is aborted on errors and panics
+		defer func() {
+			_ = abortTransaction(sc)
+		}()
+
 		// prepare counter
 		var attempts int
 
@@ -317,7 +327,7 @@ func (s *Store) RT(ctx context.Context, maxAttempts int, fn func(ctx context.Con
 			}))
 			if err != nil {
 				// abort transaction
-				_ = sc.AbortTransaction(sc)
+				_ = abortTransaction(sc)
 
 				// handle transient transaction errors
 				if attempts < maxAttempts && sc.Err() == nil && IsTransient(err) && retryDelay(sc, attempts) {
@@ -329,7 +339,7 @@ func (s *Store) RT(ctx context.Context, maxAttempts int, fn func(ctx context.Con
 
 		Commit:
 			// commit transaction
-			err = sc.CommitTransaction(sc)
+			err = commitTransaction(sc)
 			if err != nil {
 				// handle unknown commit result error
 				if attempts < maxAttempts && sc.Err() == nil && isUnknownCommitResultError(err) {
@@ -401,6 +411,31 @@ func HasTransaction(ctx context.Context) bool {
 func IsTransient(err error) bool {
 	var cmdErr mongo.CommandError
 	return errors.As(err, &cmdErr) && cmdErr.HasErrorLabel(driver.TransientTransactionError)
+}
+
+// abortTransaction will abort the current transaction, even if the context has
+// been cancelled. The server would otherwise not be told about the abort and
+// keep the transaction and its locks until it expires (60s by default). It has
+// no effect if the transaction has already been committed or aborted.
+func abortTransaction(sc lungo.ISessionContext) error {
+	// create context
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(sc), abortTimeout)
+	defer cancel()
+
+	return sc.AbortTransaction(ctx)
+}
+
+// commitTransaction will commit the current transaction, unless the context has
+// been cancelled. The driver would otherwise consider the transaction committed
+// without having told the server, which prevents it from being aborted.
+func commitTransaction(sc lungo.ISessionContext) error {
+	// check context
+	err := sc.Err()
+	if err != nil {
+		return err
+	}
+
+	return sc.CommitTransaction(sc)
 }
 
 // retryDelay will wait before a transaction is tried again and return whether
