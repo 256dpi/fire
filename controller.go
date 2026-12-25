@@ -474,14 +474,12 @@ func (c *Controller) handle(prefix string, ctx *Context, selector bson.M, write 
 		c.runOperation(ctx)
 	}
 
-	// write status if resource has been deleted
-	if write && ctx.Operation == Delete {
-		ctx.ResponseWriter.WriteHeader(ctx.ResponseCode)
-	}
-
-	// write response if available
+	// write response if available or just the status of a delete, both are only
+	// written once the transaction has been committed
 	if write && ctx.Response != nil {
 		xo.AbortIf(jsonapi.WriteResponse(ctx.ResponseWriter, ctx.ResponseCode, ctx.Response))
+	} else if write && ctx.Operation == Delete {
+		ctx.ResponseWriter.WriteHeader(ctx.ResponseCode)
 	}
 }
 
@@ -938,8 +936,11 @@ func (c *Controller) deleteResource(ctx *Context) {
 	// run notifiers
 	c.runCallbacks(ctx, Notifier, c.Notifiers, http.StatusInternalServerError)
 
-	// set status, it is written once the transaction has been committed
+	// set status, a response set by a notifier requires a status with a body
 	ctx.ResponseCode = http.StatusNoContent
+	if ctx.Response != nil {
+		ctx.ResponseCode = http.StatusOK
+	}
 }
 
 func (c *Controller) getRelatedResources(ctx *Context) {
