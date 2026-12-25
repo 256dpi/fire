@@ -7751,6 +7751,7 @@ func TestRetryConflictsAttempts(t *testing.T) {
 
 		var attempts, deferred, failures int
 		var failure error
+		var block bool
 		controller := &Controller{
 			Model:          &postModel{},
 			RetryConflicts: true,
@@ -7799,6 +7800,10 @@ func TestRetryConflictsAttempts(t *testing.T) {
 
 					if attempts <= failures {
 						return failure
+					}
+					if block {
+						<-ctx.Done()
+						return ctx.Err()
 					}
 					return nil
 				}),
@@ -7897,6 +7902,25 @@ func TestRetryConflictsAttempts(t *testing.T) {
 		assert.Greater(t, attempts, 1)
 		assert.Less(t, attempts, maxWriteAttempts)
 		assert.Equal(t, 0, tester.Count(&postModel{}))
+
+		// write timeout elapses while trying again
+		reset(1, conflict)
+		block = true
+		tester.Request("POST", "posts", create, func(r *httptest.ResponseRecorder, rq *http.Request) {
+			assert.Equal(t, http.StatusServiceUnavailable, r.Result().StatusCode, tester.DebugRequest(rq, r))
+		})
+		assert.Equal(t, 2, attempts)
+		assert.Empty(t, errs)
+		assert.Equal(t, 0, tester.Count(&postModel{}))
+
+		// write timeout elapses without a conflict
+		reset(0, nil)
+		tester.Request("POST", "posts", create, func(r *httptest.ResponseRecorder, rq *http.Request) {
+			assert.Equal(t, http.StatusInternalServerError, r.Result().StatusCode, tester.DebugRequest(rq, r))
+		})
+		assert.Equal(t, 1, attempts)
+		assert.Len(t, errs, 1)
+		block = false
 		controller.WriteTimeout = 30 * time.Second
 
 		// without the flag nothing is retried

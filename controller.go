@@ -18,6 +18,7 @@ import (
 	"github.com/256dpi/xo"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/bsontype"
+	"go.mongodb.org/mongo-driver/mongo"
 
 	"github.com/256dpi/fire/coal"
 	"github.com/256dpi/fire/stick"
@@ -495,11 +496,15 @@ func (c *Controller) retryOperation(ctx *Context) error {
 	deadline := time.Now().Add(c.WriteTimeout)
 
 	// run operation until it does not conflict
+	var attempts int
 	err := c.Store.RT(ctx.Context, maxWriteAttempts, func(tc context.Context) (err error) {
 		// return aborts as errors to have them checked, panics are passed on
 		defer xo.Resume(func(e error) {
 			err = e
 		})
+
+		// increment
+		attempts++
 
 		// check deadline
 		if !time.Now().Before(deadline) {
@@ -520,6 +525,11 @@ func (c *Controller) retryOperation(ctx *Context) error {
 		})
 	})
 	if coal.IsTransient(err) {
+		return ErrWriteConflict.Wrap()
+	}
+
+	// check if the deadline has been exceeded while trying again
+	if attempts > 1 && mongo.IsTimeout(err) && !time.Now().Before(deadline) {
 		return ErrWriteConflict.Wrap()
 	}
 
