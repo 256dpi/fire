@@ -59,6 +59,53 @@ func TestClient(t *testing.T) {
 		}, model)
 		assert.NotNil(t, doc)
 
+		id := coal.New()
+		stale := *model.(*testModel)
+		model, doc, err = client.Patch(&stale, jsonapi.Map{
+			"string": "patched",
+		}, map[string]*jsonapi.Document{
+			"opt-one": ToOne("foos", &id),
+		})
+		assert.NoError(t, err)
+		assert.Equal(t, &testModel{
+			Base:   *model.GetBase(),
+			String: "patched",
+			Bool:   true,
+			OptOne: &id,
+		}, model)
+		assert.NotNil(t, doc)
+
+		model, doc, err = client.Patch(&stale, jsonapi.Map{
+			"bool": false,
+		}, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, &testModel{
+			Base:   *model.GetBase(),
+			String: "patched",
+			OptOne: &id,
+		}, model)
+		assert.NotNil(t, doc)
+
+		model, doc, err = client.Patch(&stale, jsonapi.Map{
+			"string": "string",
+			"bool":   true,
+		}, map[string]*jsonapi.Document{
+			"opt-one": ToOne("foos", nil),
+		})
+		assert.NoError(t, err)
+		assert.Equal(t, &testModel{
+			Base:   *model.GetBase(),
+			String: "string",
+			Bool:   true,
+		}, model)
+		assert.NotNil(t, doc)
+
+		_, _, err = client.Patch(&testModel{Base: coal.B(coal.New())}, jsonapi.Map{
+			"string": "string",
+		}, nil)
+		assert.Error(t, err)
+		assert.True(t, ErrResourceNotFound.Is(err))
+
 		model, doc, err = client.Find(model)
 		assert.NoError(t, err)
 		assert.Equal(t, &testModel{
@@ -130,6 +177,52 @@ func TestModelClient(t *testing.T) {
 			Bool:   true,
 		}, model)
 		assert.NotNil(t, doc)
+
+		id := coal.New()
+		model, doc, err = client.Patch(model.ID(), jsonapi.Map{
+			"string": "patched",
+		}, map[string]*jsonapi.Document{
+			"opt-one": ToOne("foos", &id),
+		})
+		assert.NoError(t, err)
+		assert.Equal(t, &testModel{
+			Base:   *model.GetBase(),
+			String: "patched",
+			Bool:   true,
+			OptOne: &id,
+		}, model)
+		assert.NotNil(t, doc)
+
+		model, doc, err = client.Patch(model.ID(), jsonapi.Map{
+			"bool": false,
+		}, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, &testModel{
+			Base:   *model.GetBase(),
+			String: "patched",
+			OptOne: &id,
+		}, model)
+		assert.NotNil(t, doc)
+
+		model, doc, err = client.Patch(model.ID(), jsonapi.Map{
+			"string": "string",
+			"bool":   true,
+		}, map[string]*jsonapi.Document{
+			"opt-one": ToOne("foos", nil),
+		})
+		assert.NoError(t, err)
+		assert.Equal(t, &testModel{
+			Base:   *model.GetBase(),
+			String: "string",
+			Bool:   true,
+		}, model)
+		assert.NotNil(t, doc)
+
+		_, _, err = client.Patch(coal.New(), jsonapi.Map{
+			"string": "string",
+		}, nil)
+		assert.Error(t, err)
+		assert.True(t, ErrResourceNotFound.Is(err))
 
 		model, doc, err = client.Find(model.ID())
 		assert.NoError(t, err)

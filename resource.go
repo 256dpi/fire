@@ -81,6 +81,26 @@ func ConvertModel(model coal.Model) (*jsonapi.Resource, error) {
 	return res, nil
 }
 
+// ToOne returns the document that sets a to-one relationship to the resource with
+// the provided type and ID, or unsets it if the ID is nil.
+func ToOne(typ string, id *coal.ID) *jsonapi.Document {
+	// handle unset
+	if id == nil {
+		return &jsonapi.Document{
+			Data: &jsonapi.HybridResource{},
+		}
+	}
+
+	return &jsonapi.Document{
+		Data: &jsonapi.HybridResource{
+			One: &jsonapi.Resource{
+				Type: typ,
+				ID:   id.Hex(),
+			},
+		},
+	}
+}
+
 // AssignResource will assign the provided resource to the specified model.
 func AssignResource(model coal.Model, res *jsonapi.Resource) error {
 	// get meta

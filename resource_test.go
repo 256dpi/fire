@@ -1,6 +1,7 @@
 package fire
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/256dpi/jsonapi/v2"
@@ -135,6 +136,18 @@ func TestConvertModel(t *testing.T) {
 			},
 		},
 	}, res)
+}
+
+func TestToOne(t *testing.T) {
+	id := coal.New()
+
+	buf, err := json.Marshal(ToOne("foos", &id))
+	assert.NoError(t, err)
+	assert.JSONEq(t, `{"data":{"type":"foos","id":"`+id.Hex()+`"}}`, string(buf))
+
+	buf, err = json.Marshal(ToOne("foos", nil))
+	assert.NoError(t, err)
+	assert.JSONEq(t, `{"data":null}`, string(buf))
 }
 
 func TestAssignResource(t *testing.T) {

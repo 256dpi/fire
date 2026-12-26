@@ -110,6 +110,32 @@ func (c *Client) Update(model coal.Model) (coal.Model, *jsonapi.Document, error)
 	return updatedModel, doc, nil
 }
 
+// Patch will update only the provided attributes and relationships of the
+// provided model and return the updated model. All other fields are left as they
+// are stored and the model itself only provides the type and ID. Attributes and
+// relationships are keyed by their JSON:API names.
+func (c *Client) Patch(model coal.Model, attributes jsonapi.Map, relationships map[string]*jsonapi.Document) (coal.Model, *jsonapi.Document, error) {
+	// update resource
+	doc, err := c.client.Update(&jsonapi.Resource{
+		Type:          c.getType(model),
+		ID:            model.ID().Hex(),
+		Attributes:    attributes,
+		Relationships: relationships,
+	})
+	if err != nil {
+		return nil, doc, c.rewriteError(err)
+	}
+
+	// get patched model
+	patchedModel := coal.GetMeta(model).Make()
+	err = AssignResource(patchedModel, doc.Data.One)
+	if err != nil {
+		return nil, doc, err
+	}
+
+	return patchedModel, doc, nil
+}
+
 // Delete will delete the provided model.
 func (c *Client) Delete(model coal.Model) error {
 	// delete resource
@@ -210,6 +236,23 @@ func (c *ModelClient[M]) Update(model M) (M, *jsonapi.Document, error) {
 	m, doc, err := c.Client.Update(model)
 	if err != nil {
 		var zero M
+		return zero, doc, err
+	}
+
+	return m.(M), doc, nil
+}
+
+// Patch will update only the provided attributes and relationships of the model
+// with the provided ID and return the updated model. All other fields are left
+// as they are stored. Attributes and relationships are keyed by their JSON:API
+// names.
+func (c *ModelClient[M]) Patch(id coal.ID, attributes jsonapi.Map, relationships map[string]*jsonapi.Document) (M, *jsonapi.Document, error) {
+	// perform patch
+	var zero M
+	model := coal.GetMeta(zero).Make().(M)
+	model.GetBase().DocID = id
+	m, doc, err := c.Client.Patch(model, attributes, relationships)
+	if err != nil {
 		return zero, doc, err
 	}
 
