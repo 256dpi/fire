@@ -23,6 +23,11 @@ import (
 // If the job is requeueable, isolation is zero and a job with the same label
 // is dequeued, that job is flagged to be requeued instead. See RequeueableJob
 // for details.
+//
+// Note: A job that reads what the transaction changes should be enqueued after
+// the commit. In the transaction, no job is queued if one with the same label
+// is waiting, which may then run before the commit and read the old state. A
+// requeueable job does not prevent that, as only dequeued jobs are flagged.
 func Enqueue(ctx context.Context, store *coal.Store, job Job, delay, isolation time.Duration) (bool, error) {
 	// get meta and base
 	meta := GetMeta(job)

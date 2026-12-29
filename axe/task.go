@@ -391,8 +391,10 @@ func (t *Task) execute(queue *Queue, name string, id coal.ID) error {
 	}
 
 	// prepare a context for the job state updates that is not cancelled by
-	// closing the queue, so the outcome of the handler is still recorded
-	stateContext := context.WithoutCancel(outerContext)
+	// closing the queue right away, so the outcome of the handler is still
+	// recorded, but does not hold up the close if the database is unreachable
+	stateContext, cancelState := graceContext(outerContext, closeGrace)
+	defer cancelState()
 
 	// check if the handler has been interrupted by closing the queue
 	interrupted := !queue.tomb.Alive() && errors.Is(err, context.Canceled)
@@ -475,4 +477,24 @@ func (t *Task) execute(queue *Queue, name string, id coal.ID) error {
 	}
 
 	return nil
+}
+
+// graceContext returns a context with the values of the parent that is
+// cancelled once the grace period has passed after the parent is done.
+func graceContext(parent context.Context, grace time.Duration) (context.Context, context.CancelFunc) {
+	// create context
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
+
+	// cancel context after the grace period
+	stop := context.AfterFunc(parent, func() {
+		timer := time.AfterFunc(grace, cancel)
+		context.AfterFunc(ctx, func() {
+			timer.Stop()
+		})
+	})
+
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }

@@ -14,6 +14,10 @@ import (
 	"github.com/256dpi/fire/stick"
 )
 
+// closeGrace is the time the outcome of a job may take to be recorded once the
+// queue is closed.
+const closeGrace = 10 * time.Second
+
 type board struct {
 	sync.Mutex
 	jobs map[coal.ID]*Model
@@ -113,7 +117,8 @@ func (q *Queue) Add(task *Task) {
 }
 
 // Enqueue will enqueue a job. If the context carries a transaction it must be
-// associated with the store that is also used by the queue.
+// associated with the store that is also used by the queue. See the function
+// Enqueue for what to consider in a transaction.
 func (q *Queue) Enqueue(ctx context.Context, job Job, delay, isolation time.Duration) (bool, error) {
 	return Enqueue(ctx, q.options.Store, job, delay, isolation)
 }
@@ -210,7 +215,8 @@ func (q *Queue) Run() chan struct{} {
 }
 
 // Close will close the queue. Active jobs are cancelled, the errors caused
-// by that are not reported.
+// by that are not reported. The outcome of the jobs is still recorded, for which
+// the close waits up to ten seconds if the database is unreachable.
 func (q *Queue) Close() {
 	// kill first, so cancellations are known to be caused by the close
 	q.tomb.Kill(nil)

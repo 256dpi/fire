@@ -1,6 +1,7 @@
 package axe
 
 import (
+	"context"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -1057,6 +1058,45 @@ func TestQueueCloseFinish(t *testing.T) {
 		assert.Equal(t, Completed, model.State)
 		assert.Equal(t, 1, model.Attempts)
 	})
+}
+
+func TestGraceContext(t *testing.T) {
+	type key struct{}
+
+	// is cancelled a while after the parent and keeps its values
+	parent, cancelParent := context.WithCancel(context.WithValue(context.Background(), key{}, "foo"))
+	ctx, cancel := graceContext(parent, 100*time.Millisecond)
+	defer cancel()
+	assert.Equal(t, "foo", ctx.Value(key{}))
+
+	time.Sleep(150 * time.Millisecond)
+	assert.NoError(t, ctx.Err())
+
+	cancelParent()
+	time.Sleep(20 * time.Millisecond)
+	assert.NoError(t, ctx.Err())
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		assert.Fail(t, "not cancelled")
+	}
+
+	// is cancelled a while after a parent that is already done
+	ctx, cancel = graceContext(parent, 20*time.Millisecond)
+	defer cancel()
+	assert.NoError(t, ctx.Err())
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		assert.Fail(t, "not cancelled")
+	}
+
+	// can be cancelled early
+	ctx, cancel = graceContext(context.Background(), time.Hour)
+	cancel()
+	assert.Error(t, ctx.Err())
 }
 
 func TestQueueRequeue(t *testing.T) {
