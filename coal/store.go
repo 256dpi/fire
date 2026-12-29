@@ -24,6 +24,7 @@ const (
 	retryMinDelay = 5 * time.Millisecond
 	retryMaxDelay = 250 * time.Millisecond
 	abortTimeout  = 5 * time.Second
+	commitTimeout = 30 * time.Second
 )
 
 // MustConnect will call Connect and panic on errors.
@@ -426,8 +427,10 @@ func abortTransaction(sc lungo.ISessionContext) error {
 }
 
 // commitTransaction will commit the current transaction, unless the context has
-// been cancelled. The driver would otherwise consider the transaction committed
-// without having told the server, which prevents it from being aborted.
+// been cancelled. From then on a cancellation is ignored. The driver would
+// otherwise consider the transaction committed without having told the server,
+// which prevents it from being aborted and keeps its locks until it expires. The
+// timeout is generous, as a commit that exceeds it may still go through.
 func commitTransaction(sc lungo.ISessionContext) error {
 	// check context
 	err := sc.Err()
@@ -435,7 +438,11 @@ func commitTransaction(sc lungo.ISessionContext) error {
 		return err
 	}
 
-	return sc.CommitTransaction(sc)
+	// create context
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(sc), commitTimeout)
+	defer cancel()
+
+	return sc.CommitTransaction(ctx)
 }
 
 // retryDelay will wait before a transaction is tried again and return whether

@@ -5,10 +5,12 @@ import (
 	"io"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/256dpi/xo"
 	"github.com/stretchr/testify/assert"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 func TestConnect(t *testing.T) {
@@ -283,4 +285,78 @@ func TestStoreCancellation(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestStoreCommitCancellation(t *testing.T) {
+	// use a client with a single connection to let the commit wait for it, and
+	// another one to check the document from outside
+	store := MustConnect("mongodb://0.0.0.0/test-fire-coal?maxPoolSize=1", xo.Crash)
+	defer store.Close()
+	tester := NewTester(mongoStore, modelList...)
+	tester.Clean()
+
+	transactions := map[string]func(context.Context, func(context.Context) error) error{
+		"T": func(ctx context.Context, fn func(context.Context) error) error {
+			return store.T(ctx, false, fn)
+		},
+		"RT": func(ctx context.Context, fn func(context.Context) error) error {
+			return store.RT(ctx, 5, fn)
+		},
+	}
+
+	for name, transaction := range transactions {
+		t.Run(name, func(t *testing.T) {
+			post := tester.Insert(&postModel{
+				Base:  B(),
+				Title: "foo",
+			}).(*postModel)
+
+			// open a stream, which occupies the connection while it waits for
+			// changes after the first batch
+			stream, err := store.C(&commentModel{}).Native().Watch(nil, bson.A{}, options.ChangeStream().SetMaxAwaitTime(time.Second))
+			assert.NoError(t, err)
+			defer stream.Close(nil)
+			assert.False(t, stream.TryNext(context.Background()))
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var wg sync.WaitGroup
+			defer wg.Wait()
+
+			// change document and cancel context while the commit is waiting
+			err = transaction(ctx, func(ctx context.Context) error {
+				found, err := store.M(post).Update(ctx, nil, post.ID(), bson.M{
+					"$set": bson.M{
+						"Title": "bar",
+					},
+				}, false)
+				assert.NoError(t, err)
+				assert.True(t, found)
+
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					stream.TryNext(context.Background())
+				}()
+				time.Sleep(100 * time.Millisecond)
+
+				time.AfterFunc(100*time.Millisecond, cancel)
+
+				return nil
+			})
+			assert.NoError(t, err)
+			assert.Error(t, ctx.Err())
+
+			// the document must be changed and not be locked anymore
+			err = mongoStore.T(nil, false, func(ctx context.Context) error {
+				var p postModel
+				found, err := mongoStore.M(&p).Find(ctx, &p, post.ID(), true)
+				assert.True(t, found)
+				assert.Equal(t, "bar", p.Title)
+				return err
+			})
+			assert.NoError(t, err)
+		})
+	}
 }
