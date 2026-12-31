@@ -186,7 +186,7 @@ func (m *manager) handle(ctx *fire.Context) error {
 
 			// read next message from connection
 			typ, bytes, err := conn.ReadMessage()
-			if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+			if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived, websocket.CloseAbnormalClosure) {
 				close(errs)
 				return
 			} else if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
