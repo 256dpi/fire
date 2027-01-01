@@ -64,9 +64,8 @@ type Context struct {
 	// Usage: Read Only
 	Tracer *xo.Tracer
 
-	parent   context.Context
-	cancel   context.CancelFunc
-	lifetime time.Duration
+	parent context.Context
+	cancel context.CancelFunc
 }
 
 // Extend will extend the timeout and lifetime of the job.
@@ -93,9 +92,6 @@ func (c *Context) Extend(timeout, lifetime time.Duration) error {
 
 	// replace context
 	c.Context, c.cancel = context.WithTimeout(c.parent, lifetime)
-
-	// update lifetime
-	c.lifetime = lifetime
 
 	return nil
 }
@@ -350,9 +346,6 @@ func (t *Task) execute(queue *Queue, name string, id coal.ID) error {
 		return nil
 	}
 
-	// get time
-	start := time.Now()
-
 	// TODO: Create a context without deadline and just a cancel function? Then
 	//  we can arrange for the cancel function being called by a timer, which
 	//  would allow proper extension of the lifetime.
@@ -362,15 +355,14 @@ func (t *Task) execute(queue *Queue, name string, id coal.ID) error {
 
 	// prepare context
 	ctx := &Context{
-		Context:  innerContext,
-		Job:      job,
-		Attempt:  attempt,
-		Task:     t,
-		Queue:    queue,
-		Tracer:   tracer,
-		parent:   outerContext,
-		cancel:   cancel,
-		lifetime: t.Lifetime,
+		Context: innerContext,
+		Job:     job,
+		Attempt: attempt,
+		Task:    t,
+		Queue:   queue,
+		Tracer:  tracer,
+		parent:  outerContext,
+		cancel:  cancel,
 	}
 
 	// ensure cancel
@@ -384,9 +376,10 @@ func (t *Task) execute(queue *Queue, name string, id coal.ID) error {
 		return t.Handler(ctx)
 	})
 
-	// return immediately if lifetime has been reached. another worker might
-	// already have dequeued the job
-	if time.Since(start) > ctx.lifetime {
+	// return immediately if the lifetime, which may have been extended, has been
+	// reached. another worker might already have dequeued the job
+	deadline, _ := ctx.Deadline()
+	if time.Now().After(deadline) {
 		return xo.F(`task "%s" ran longer than the specified lifetime`, name)
 	}
 

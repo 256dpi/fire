@@ -791,6 +791,71 @@ func TestQueueExtend(t *testing.T) {
 	})
 }
 
+func TestQueueExtendRepeatedly(t *testing.T) {
+	withTester(t, func(t *testing.T, tester *fire.Tester) {
+		done := make(chan bool, 1)
+		errs := make(chan error, 10)
+
+		queue := NewQueue(Options{
+			Store: tester.Store,
+			Reporter: func(err error) {
+				errs <- err
+			},
+		})
+
+		queue.Add(&Task{
+			Job: &testJob{},
+			Handler: func(ctx *Context) error {
+				// run longer in total than the lifetime, but never longer than
+				// that without an extension
+				for i := 0; i < 5; i++ {
+					select {
+					case <-time.After(200 * time.Millisecond):
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+
+					err := ctx.Extend(2*time.Second, 500*time.Millisecond)
+					if err != nil {
+						return err
+					}
+				}
+
+				return nil
+			},
+			Notifier: func(ctx *Context, cancelled bool, reason string) error {
+				done <- cancelled
+				return nil
+			},
+			Timeout:  2 * time.Second,
+			Lifetime: 500 * time.Millisecond,
+		})
+
+		<-queue.Run()
+
+		job := testJob{
+			Data: "Hello!",
+		}
+
+		enqueued, err := queue.Enqueue(nil, &job, 0, 0)
+		assert.NoError(t, err)
+		assert.True(t, enqueued)
+
+		select {
+		case cancelled := <-done:
+			assert.False(t, cancelled)
+		case err := <-errs:
+			assert.NoError(t, err)
+		}
+
+		model := tester.Fetch(&Model{}, job.ID()).(*Model)
+		assert.Equal(t, Completed, model.State)
+		assert.Equal(t, 1, model.Attempts)
+
+		queue.Close()
+	})
+}
+
 func TestQueueExisting(t *testing.T) {
 	withTester(t, func(t *testing.T, tester *fire.Tester) {
 		job := testJob{
